@@ -11,20 +11,38 @@ namespace MyFakeCLI
             ShowCopyrightSplash(durationMs: 2200);
 
             var logs = new ConcurrentQueue<string>();
+
+            var fileLogs = new ConcurrentQueue<string>();
+            const string logFilePath = "console-activity.log";
+            using var logSignal = new AutoResetEvent(false);
+
             var inputBuffer = new StringBuilder();
             var state = new AppState(delayMs: 500, isPaused: 0, commandMode: 0);
             using var cts = new CancellationTokenSource();
 
             void PushLog(string message)
             {
+                var plainTimestamp = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff");
+                var plainText = Markup.Remove(message);
+
                 logs.Enqueue($"[grey]{DateTime.Now:HH:mm:ss.fff}[/] {message}");
                 while (logs.Count > 14)
                 {
                     logs.TryDequeue(out _);
                 }
+
+                fileLogs.Enqueue($"{plainTimestamp} {plainText}");
+                logSignal.Set();
             }
 
             PushLog("[cyan]Started. Press ':' to enter a command or 'p' to pause.[/]");
+
+            var logWriterThread = new Thread(() => RunLogWriter(fileLogs, logFilePath, logSignal, cts.Token))
+            {
+                IsBackground = true,
+                Name = "FileLogWriter"
+            };
+            logWriterThread.Start();
 
             // Background worker: its interval can be changed on the fly via the "rate <ms>" command
             var workerThread = new Thread(() => RunWorker(state, cts.Token, PushLog))
@@ -33,6 +51,7 @@ namespace MyFakeCLI
                 Name = "BackgroundWorker"
             };
             workerThread.Start();
+
 
             try
             {
@@ -59,7 +78,9 @@ namespace MyFakeCLI
             finally
             {
                 cts.Cancel();
+                logSignal.Set();
                 workerThread.Join(TimeSpan.FromSeconds(2));
+                logWriterThread.Join(TimeSpan.FromSeconds(2));
             }
         }
 
@@ -287,6 +308,35 @@ namespace MyFakeCLI
             layout["input"].Update(inputPanel);
 
             return layout;
+        }
+
+        private static void RunLogWriter(
+            ConcurrentQueue<string> fileLogs,
+            string filePath,
+            EventWaitHandle signal,
+            CancellationToken token)
+        {
+            using var writer = new StreamWriter(filePath, append: true, Encoding.UTF8)
+            {
+                AutoFlush = true
+            };
+
+            WaitHandle[] handles = [signal, token.WaitHandle];
+
+            while (true)
+            {
+                while (fileLogs.TryDequeue(out var line))
+                {
+                    writer.WriteLine(line);
+                }
+
+                if (token.IsCancellationRequested && fileLogs.IsEmpty)
+                {
+                    break;
+                }
+
+                WaitHandle.WaitAny(handles, 200);
+            }
         }
 
         private sealed class AppState(int delayMs, int isPaused, int commandMode)
